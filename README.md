@@ -47,7 +47,21 @@ Fork of [yufeioptimal/cloudcompare-mcp](https://github.com/yufeioptimal/cloudcom
 
 v0.4.2: the merged file keeps the coordinate system of the reference scan (GeoTIFF keys / WKT copied without pyproj), and `register_scans` also writes `<output>_scansioni.geojson` (footprint of every scan with its correction and contact before/after, ready for QGIS) and `<output>_report.json`.
 
-Tested on four georeferenced scans of the Leros hospital tunnels (2.7 M points, 5–12 % overlap): a free ICP slid by ~10 m; translation-only aligned them (vertical offsets of 10–48 cm), contact at junctions doubled and the median gap dropped from ~8 to ~5 cm.
+Note (Leros hospital tunnels): these phone scans had errors of tens of metres and ~90° in heading, so the small translation-only corrections first reported here were not a valid join. Small ICP corrections are only meaningful when the starting positions are already right; otherwise use `coarse` (scans that touch) or known points.
+
+## New in v0.5.0 — automatic search in `register_scans`
+
+`coarse: true` joins scans that physically touch but whose positions are wrong — typical of phone LiDAR (Scaniverse, Polycam) inside tunnels, where GPS and compass fail, or of TLS stations with no common frame. No starting position is needed:
+
+1. every heading (step 5°) is tried; for each one the best XYZ offset comes from a 3D correlation of voxel occupancy (FFT);
+2. the best candidates are refined with a trimmed ICP that rotates only about the vertical;
+3. the result is accepted only if at least `min_fit` (default 20 %) of the scan lies within 10 cm of the model, and a warning is given when a clearly different position fits almost as well.
+
+Only numpy/scipy are used (no new dependency). Scans must be levelled (Z up), which LiDAR phones and TLS provide.
+
+Tested on three phone scans of an underground shelter (Elafina, Rhodes, 1.6 M points): the scans were 8–15 m (and up to 7.8 m in height) away from where they belong relative to each other. The search placed them with 67 % and 53 % of the points within 10 cm (median gap 4 cm), the same solution found by an independent FPFH/RANSAC registration (Open3D) to within 6–12 cm. About 2 minutes per scan.
+
+When the scans do **not** touch (no overlap at all) no automatic method can join them: use known points (entrances, a verified survey plan) instead.
 
 ## Tools
 
@@ -69,7 +83,7 @@ Tested on four georeferenced scans of the Leros hospital tunnels (2.7 M points, 
 | `run_cloudcompare_command` | ✓ | Any CloudCompare command line (advanced) |
 | `cut_ceiling` | – | **Scappellamento**: remove the vault relative to the local floor (sloping passages, multi-level caves), or plan slice at a height band (e.g. 1 m) |
 | `extract_sections` | – | Vertical sections along a line or every N m perpendicular to a centerline (list or QGIS GeoJSON); LAS + CSV per section + GeoJSON traces + picture |
-| `register_scans` | ✓ (ICP) | Join several scans: ICP chain/reference alignment, transform applied to original LAS points, merged file with `scan_id` |
+| `register_scans` | ✓ (ICP) | Join several scans: automatic search (`coarse`) or ICP chain/reference alignment, transform applied to original LAS points, merged file with `scan_id`, GeoJSON for QGIS |
 
 All CloudCompare tools work on files in batch (CloudCompare's command-line mode). They do not drive an open CloudCompare window.
 

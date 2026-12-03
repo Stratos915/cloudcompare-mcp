@@ -19,7 +19,7 @@ from typing import Any
 
 import numpy as np
 
-# ── LAS helpers ──────────────────────────────────────────────────────────────
+# ── LAS helpers ──────────────────────────────────────────────────────────────────────────────
 
 
 def is_las(path: str) -> bool:
@@ -180,7 +180,7 @@ def merge_las_with_ids(paths: list[str], output: str, field: str = "scan_id") ->
     return {"points_per_scan": counts, "total_points": int(n_total)}
 
 
-# ── Registration helpers ─────────────────────────────────────────────────────
+# ── Registration helpers ─────────────────────────────────────────────────────────────────────
 
 
 def _sample(xyz: Any, n: int, seed: int = 0) -> Any:
@@ -314,7 +314,7 @@ def ceiling_cut_mask(
     return keep, hab
 
 
-# ── Sections ─────────────────────────────────────────────────────────────────
+# ── Sections ─────────────────────────────────────────────────────────────────────────────
 
 
 def read_centerline(path: str) -> list[list[float]]:
@@ -477,3 +477,119 @@ def plot_cut(x: Any, y: Any, z: Any, keep: Any, title: str, check_sections: list
     fig.savefig(buf, format="png", dpi=90)
     plt.close(fig)
     return base64.b64encode(buf.getvalue()).decode()
+
+
+# ── Automatic coarse alignment (no starting position needed) ─────────────────
+
+def _yaw_matrix(deg: float) -> Any:
+    a = math.radians(deg)
+    return np.array([[math.cos(a), -math.sin(a), 0.0], [math.sin(a), math.cos(a), 0.0], [0.0, 0.0, 1.0]])
+
+
+def _voxels(xyz: Any, voxel: float) -> tuple[Any, Any]:
+    """Occupied voxel indices (unique) and the grid origin."""
+    origin = xyz.min(axis=0)
+    idx = np.unique(np.floor((xyz - origin) / voxel).astype(np.int64), axis=0)
+    return idx, origin
+
+
+def _grid(idx: Any) -> Any:
+    g = np.zeros(tuple(idx.max(axis=0) + 1), dtype=np.float32)
+    g[idx[:, 0], idx[:, 1], idx[:, 2]] = 1.0
+    return g
+
+
+def yaw_icp(src: Any, ref: Any, matrix: Any, iterations: int = 40, max_dist: float = 1.0,
+            min_dist: float = 0.08, trim: float = 70.0, sample: int = 200_000) -> Any:
+    """Trimmed ICP with rotation only about the vertical (levelled scans) plus XYZ translation.
+
+    Starts from `matrix` (4x4) and returns the refined 4x4 matrix applied to `src`.
+    """
+    from scipy.spatial import cKDTree
+
+    tree = cKDTree(ref)
+    pts = _sample(src, sample, seed=3)
+    m = np.array(matrix, dtype=np.float64)
+    radius = max_dist
+    for _ in range(iterations):
+        q = pts @ m[:3, :3].T + m[:3, 3]
+        d, j = tree.query(q, distance_upper_bound=radius)
+        ok = np.isfinite(d)
+        if ok.sum() < 200:
+            break
+        keep = d[ok] <= np.percentile(d[ok], trim)
+        a, b = q[ok][keep], ref[j[ok][keep]]
+        ca, cb = a.mean(axis=0), b.mean(axis=0)
+        h = (a[:, :2] - ca[:2]).T @ (b[:, :2] - cb[:2])
+        ang = math.atan2(h[0, 1] - h[1, 0], h[0, 0] + h[1, 1])
+        step = np.eye(4)
+        step[:3, :3] = _yaw_matrix(math.degrees(ang))
+        step[:3, 3] = cb - step[:3, :3] @ ca
+        m = step @ m
+        radius = max(min_dist, radius * 0.85)
+        if abs(ang) < 1e-5 and np.linalg.norm(step[:3, 3]) < 1e-4 and radius <= min_dist:
+            break
+    return m
+
+
+def coarse_align(src: Any, ref: Any, voxel: float = 0.25, yaw_step: float = 5.0,
+                 sample: int = 400_000, fit_radius: float = 0.10) -> tuple[Any, dict]:
+    """Find where `src` fits on `ref` without any starting position.
+
+    For scans that touch but whose GPS/compass positions are wrong (phone LiDAR,
+    unlinked TLS stations). Assumes both are levelled (rotation only about Z):
+    every heading is tried, the best XYZ offset for each comes from a 3D FFT
+    correlation of voxel occupancy, the best candidates are refined with a
+    yaw+XYZ trimmed ICP. Returns the 4x4 matrix for `src` and quality figures:
+    fit = share of src points within `fit_radius` of ref after alignment,
+    runner_up_fit = best fit of a clearly different solution (ambiguity check).
+    """
+    from scipy.ndimage import gaussian_filter
+    from scipy.signal import fftconvolve
+    from scipy.spatial import cKDTree
+
+    s = _sample(src, sample, seed=4)
+    r = _sample(ref, sample, seed=5)
+    r_idx, r_org = _voxels(r, voxel)
+    tgt = gaussian_filter(_grid(r_idx), 0.8)
+    c = s.mean(axis=0)
+    cands = []
+    for yaw in np.arange(0.0, 360.0, yaw_step):
+        rot = _yaw_matrix(yaw)
+        q = (s - c) @ rot.T
+        q_idx, q_org = _voxels(q, voxel)
+        g = _grid(q_idx)
+        cc = fftconvolve(tgt, g[::-1, ::-1, ::-1], mode="full")
+        k = np.unravel_index(int(np.argmax(cc)), cc.shape)
+        offset = np.array(k) - (np.array(g.shape) - 1)
+        t = r_org + offset * voxel - q_org            # q + t lands on ref
+        m = np.eye(4)
+        m[:3, :3] = rot
+        m[:3, 3] = t - rot @ c
+        cands.append((float(cc[k]) / len(q_idx), float(yaw), m))
+    cands.sort(key=lambda x: -x[0])
+
+    tree = cKDTree(ref)
+    test = _sample(src, 100_000, seed=6)
+    refined = []
+    for score, yaw, m in cands[:6]:
+        m2 = yaw_icp(src, ref, m)
+        d, _ = tree.query(test @ m2[:3, :3].T + m2[:3, 3], distance_upper_bound=fit_radius)
+        refined.append((float(np.isfinite(d).mean()), m2))
+    refined.sort(key=lambda x: -x[0])
+    best_fit, best = refined[0]
+    centre = src.mean(axis=0)
+
+    def _pos(mm: Any) -> Any:
+        return mm[:3, :3] @ centre + mm[:3, 3]
+
+    others = [f for f, mm in refined[1:]
+              if np.linalg.norm(_pos(mm) - _pos(best)) > 1.0 or rotation_angle_deg(mm[:3, :3] @ best[:3, :3].T) > 3.0]
+    info = {
+        "fit": round(best_fit, 3),
+        "runner_up_fit": round(max(others), 3) if others else None,
+        "yaw_deg": round(math.degrees(math.atan2(best[1, 0], best[0, 0])), 2),
+        "translation_m": np.round(best[:3, 3], 3).tolist(),
+        "voxel_m": voxel, "yaw_step_deg": yaw_step,
+    }
+    return best, info

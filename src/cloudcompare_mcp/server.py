@@ -864,7 +864,12 @@ TOOLS: list[Tool] = [
             "(< 20 %): with little overlap a free ICP slides along straight passages. engine 'cloudcompare' uses "
             "CloudCompare's ICP; engine 'native' uses a robust trimmed translation-only ICP (no CloudCompare needed, "
             "rotation must be NONE). Each result is checked: if it moves a scan more than max_shift or rotates it more "
-            "than max_rotation_deg the scan is NOT moved and a warning is returned. Reports contact before/after."
+            "than max_rotation_deg the scan is NOT moved and a warning is returned. Reports contact before/after. "
+            "coarse=true: automatic search for scans whose positions are wrong (phone GPS/compass, unlinked "
+            "stations) but that physically touch: every heading is tried and the best fit is refined with a yaw+XYZ "
+            "ICP; no starting position needed, max_shift/max_rotation_deg are not applied, the result is accepted "
+            "only if at least min_fit of the scan lies within 10 cm of the model. Scans must be levelled (Z up). "
+            "Takes about 1-3 minutes per scan."
         ),
         inputSchema={
             "type": "object",
@@ -881,6 +886,10 @@ TOOLS: list[Tool] = [
                 "random_sampling_limit": {"type": "integer", "default": 50000},
                 "max_shift": {"type": "number", "default": 2.0, "description": "Safety check: largest accepted movement (m)."},
                 "max_rotation_deg": {"type": "number", "default": 5.0, "description": "Safety check: largest accepted rotation (degrees)."},
+                "coarse": {"type": "boolean", "default": False,
+                           "description": "Automatic search of position and heading before the fine alignment (scans that touch but are far apart or turned). Ignores engine/rotation."},
+                "coarse_voxel": {"type": "number", "default": 0.25, "description": "coarse: grid size (m). 0.25 for rooms/galleries; 0.5 for large areas."},
+                "min_fit": {"type": "number", "default": 0.2, "description": "coarse: minimum share (0-1) of the scan within 10 cm of the model to accept the result."},
             },
             "required": ["scan_paths", "output_path"],
         },
@@ -1390,7 +1399,12 @@ def handle_register_scans(args: dict) -> list[TextContent]:
     use_icp = bool(args.get("icp", True))
     max_shift = float(args.get("max_shift", 2.0))
     max_rot = float(args.get("max_rotation_deg", 5.0))
-    if engine == "native" and rotation != "NONE":
+    coarse = bool(args.get("coarse", False))
+    coarse_voxel = float(args.get("coarse_voxel", 0.25))
+    min_fit = float(args.get("min_fit", 0.2))
+    if coarse:
+        engine, rotation = "native", "Z"
+    if engine == "native" and rotation != "NONE" and not coarse:
         return _err("engine 'native' only does translation: set rotation to 'NONE' (or use engine 'cloudcompare').")
 
     out_dir = Path(out).parent
@@ -1423,7 +1437,20 @@ def handle_register_scans(args: dict) -> list[TextContent]:
                            "before": survey.contact_stats(src, ref)}
 
             matrix = np.eye(4)
-            if use_icp:
+            if use_icp and coarse:
+                matrix, cinfo = survey.coarse_align(src, ref, voxel=coarse_voxel)
+                entry["method"] = "automatic search (all headings, 3D correlation) + yaw/XYZ ICP"
+                entry["coarse"] = cinfo
+                entry["translation_m"] = np.round(matrix[:3, 3], 3).tolist()
+                entry["rotation_deg"] = round(survey.rotation_angle_deg(matrix), 3)
+                if cinfo["fit"] < min_fit:
+                    entry["warning"] = (f"Rejected: only {cinfo['fit']:.0%} of the scan within 10 cm of the model "
+                                        f"(minimum {min_fit:.0%}). The scans probably do not touch: scan left where it was.")
+                    matrix = np.eye(4)
+                elif cinfo["runner_up_fit"] is not None and cinfo["runner_up_fit"] > 0.8 * cinfo["fit"]:
+                    entry["check"] = ("Two different positions fit almost equally well "
+                                      f"({cinfo['fit']:.0%} vs {cinfo['runner_up_fit']:.0%}): check the result visually.")
+            elif use_icp:
                 if engine == "native":
                     t = survey.translation_icp(src, ref)
                     matrix[:3, 3] = t
@@ -1510,11 +1537,12 @@ def handle_register_scans(args: dict) -> list[TextContent]:
     survey.write_geojson(features, geojson_path, epsg)
     report_path = str(Path(out).with_suffix("")) + "_report.json"
     Path(report_path).write_text(json.dumps({"epsg": epsg, "global_shift_used": sh, "mode": mode, "rotation": rotation,
-                                             "engine": engine, "scans": report}, indent=1, ensure_ascii=False))
+                                             "engine": engine, "coarse": coarse, "scans": report}, indent=1, ensure_ascii=False))
     return _ok({
         "success": Path(out).is_file(), "output": out, "geojson": geojson_path, "report": report_path, "epsg": epsg,
         "output_size_mb": round(Path(out).stat().st_size / 1_048_576, 2),
         "mode": mode, "rotation": rotation if use_icp else None, "engine": engine if use_icp else None,
+        "coarse": coarse,
         "global_shift_used": sh, "scans": report, "rejected_alignments": warnings, **merged,
         "note": "before/after: points within 15 cm of the model and their median gap. A good alignment has more "
                 "contact points and a smaller gap (a few cm). scan_id separates the scans in the merged file.",
